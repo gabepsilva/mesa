@@ -24,8 +24,8 @@
 namespace aco {
 namespace {
 
-constexpr unsigned num_nodes = 16;
-using mask_t = uint16_t;
+constexpr unsigned num_nodes = 64;
+using mask_t = uint64_t;
 static_assert(std::numeric_limits<mask_t>::digits >= num_nodes);
 
 struct VOPDInfo {
@@ -50,14 +50,15 @@ struct InstrInfo {
 
 struct RegisterInfo {
    mask_t read_mask; /* bitmask of nodes which have to be scheduled before the next write. */
-   uint16_t latency : 11; /* estimated outstanding latency of last register write outside the DAG. */
-   uint16_t direct_dependency : 4;     /* node that has to be scheduled before any other access. */
+   uint16_t latency : 9;  /* estimated outstanding latency of last register write outside the DAG. */
+   uint16_t direct_dependency : 6;     /* node that has to be scheduled before any other access. */
    uint16_t has_direct_dependency : 1; /* whether there is an unscheduled direct dependency. */
 };
 
 struct SchedILPContext {
    Program* program;
    bool is_vopd = false;
+   unsigned window_size = 16;
    InstrInfo nodes[num_nodes];
    RegisterInfo regs[512];
    BITSET_DECLARE(reg_has_latency, 512) = { 0 };
@@ -403,7 +404,7 @@ add_entry(SchedILPContext& ctx, Instruction* const instr, const uint32_t idx)
    entry.instr = instr;
    entry.wait_cycles = 0;
    entry.write_for_read_mask = 0;
-   const mask_t mask = BITFIELD_BIT(idx);
+   const mask_t mask = BITFIELD64_BIT(idx);
    bool reorder = can_reorder(instr);
    ctx.active_mask |= mask;
 
@@ -434,7 +435,7 @@ add_entry(SchedILPContext& ctx, Instruction* const instr, const uint32_t idx)
          if (reg_info.has_direct_dependency) {
             /* A previous dependency is still part of the DAG. */
             ctx.nodes[ctx.regs[reg].direct_dependency].write_for_read_mask |= mask;
-            entry.dependency_mask |= BITFIELD_BIT(reg_info.direct_dependency);
+            entry.dependency_mask |= BITFIELD64_BIT(reg_info.direct_dependency);
          } else if (BITSET_TEST(ctx.reg_has_latency, reg + i)) {
             entry.wait_cycles = MAX2(entry.wait_cycles, reg_info.latency);
          }
@@ -445,7 +446,7 @@ add_entry(SchedILPContext& ctx, Instruction* const instr, const uint32_t idx)
    if (needs_exec_mask(instr)) {
       for (unsigned reg = exec_lo; reg <= exec_hi; reg++) {
          if (ctx.regs[reg].has_direct_dependency) {
-            entry.dependency_mask |= BITFIELD_BIT(ctx.regs[reg].direct_dependency);
+            entry.dependency_mask |= BITFIELD64_BIT(ctx.regs[reg].direct_dependency);
             ctx.nodes[ctx.regs[reg].direct_dependency].write_for_read_mask |= mask;
          }
          ctx.regs[reg].read_mask |= mask;
@@ -454,7 +455,7 @@ add_entry(SchedILPContext& ctx, Instruction* const instr, const uint32_t idx)
    if (ctx.program->gfx_level < GFX10 && instr->isScratch()) {
       for (unsigned reg = flat_scr_lo; reg <= flat_scr_hi; reg++) {
          if (ctx.regs[reg].has_direct_dependency) {
-            entry.dependency_mask |= BITFIELD_BIT(ctx.regs[reg].direct_dependency);
+            entry.dependency_mask |= BITFIELD64_BIT(ctx.regs[reg].direct_dependency);
             ctx.nodes[ctx.regs[reg].direct_dependency].write_for_read_mask |= mask;
          }
          ctx.regs[reg].read_mask |= mask;
@@ -508,12 +509,12 @@ add_entry(SchedILPContext& ctx, Instruction* const instr, const uint32_t idx)
    entry.dependency_mask |= write_dep_mask;
    entry.dependency_mask &= ~mask;
 
-   for (unsigned i = 0; i < num_nodes; i++) {
+   for (unsigned i = 0; i < ctx.window_size; i++) {
       if (!ctx.nodes[i].instr || i == idx)
          continue;
 
       /* Add transitive dependencies. */
-      if (entry.dependency_mask & BITFIELD_BIT(i))
+      if (entry.dependency_mask & BITFIELD64_BIT(i))
          entry.dependency_mask |= ctx.nodes[i].dependency_mask;
    }
 }
@@ -521,7 +522,7 @@ add_entry(SchedILPContext& ctx, Instruction* const instr, const uint32_t idx)
 void
 remove_entry(SchedILPContext& ctx, const Instruction* const instr, const uint32_t idx)
 {
-   const mask_t mask = ~BITFIELD_BIT(idx);
+   const mask_t mask = ~BITFIELD64_BIT(idx);
    ctx.active_mask &= mask;
 
    int latency = 0;
@@ -580,10 +581,10 @@ remove_entry(SchedILPContext& ctx, const Instruction* const instr, const uint32_
       }
    }
 
-   for (unsigned i = 0; i < num_nodes; i++) {
+   for (unsigned i = 0; i < ctx.window_size; i++) {
       ctx.nodes[i].dependency_mask &= mask;
       ctx.nodes[i].wait_cycles -= stall;
-      if (ctx.nodes[idx].write_for_read_mask & BITFIELD_BIT(i) && !ctx.is_vopd) {
+      if (ctx.nodes[idx].write_for_read_mask & BITFIELD64_BIT(i) && !ctx.is_vopd) {
          ctx.nodes[i].wait_cycles = MAX2(ctx.nodes[i].wait_cycles, latency);
       }
    }
@@ -609,7 +610,7 @@ collect_clause_dependencies(const SchedILPContext& ctx, const uint8_t next, mask
 {
    const InstrInfo& entry = ctx.nodes[next];
    mask_t dependencies = entry.dependency_mask;
-   clause_mask |= BITFIELD_BIT(next);
+   clause_mask |= BITFIELD64_BIT(next);
 
    /* If we dependent on the clause, don't add our dependencies. */
    if (dependencies & clause_mask)
@@ -663,7 +664,7 @@ select_instruction_ilp(const SchedILPContext& ctx)
    unsigned idx = -1u;
    bool idx_vintrp = false;
    int32_t wait_cycles = INT32_MAX;
-   u_foreach_bit (i, mask) {
+   u_foreach_bit64 (i, mask) {
       const InstrInfo& candidate = ctx.nodes[i];
 
       /* Check if the candidate has pending dependencies. */
@@ -746,10 +747,10 @@ select_instruction_vopd(const SchedILPContext& ctx, unsigned* vopd_compat)
       return ctx.next_non_reorderable;
 
    int num_vopd_odd_minus_even =
-      (int)util_bitcount(ctx.vopd_odd_mask & mask) - (int)util_bitcount(ctx.vopd_even_mask & mask);
+      (int)util_bitcount64(ctx.vopd_odd_mask & mask) - (int)util_bitcount64(ctx.vopd_even_mask & mask);
 
    unsigned cur = -1u;
-   u_foreach_bit (i, mask) {
+   u_foreach_bit64 (i, mask) {
       const InstrInfo& candidate = ctx.nodes[i];
 
       /* Check if the candidate has pending dependencies. */
@@ -848,7 +849,7 @@ void
 do_schedule(SchedILPContext& ctx, It& insert_it, It& remove_it, It instructions_begin,
             It instructions_end)
 {
-   for (unsigned i = 0; i < num_nodes; i++) {
+   for (unsigned i = 0; i < ctx.window_size; i++) {
       if (remove_it == instructions_end)
          break;
 
@@ -890,6 +891,9 @@ void
 schedule_ilp(Program* program)
 {
    SchedILPContext ctx = {program};
+   static int opt_win = -1;
+   if (opt_win < 0) { const char* e = getenv("ACO_OPT_ILP_WINDOW"); opt_win = e ? std::clamp(atoi(e), 1, (int)num_nodes) : 16; }
+   ctx.window_size = (unsigned)opt_win;
 
    for (Block& block : program->blocks) {
       if (block.instructions.empty())
@@ -910,6 +914,9 @@ schedule_vopd(Program* program)
       return;
 
    SchedILPContext ctx = {program};
+   static int opt_win = -1;
+   if (opt_win < 0) { const char* e = getenv("ACO_OPT_ILP_WINDOW"); opt_win = e ? std::clamp(atoi(e), 1, (int)num_nodes) : 16; }
+   ctx.window_size = (unsigned)opt_win;
    ctx.is_vopd = true;
 
    for (Block& block : program->blocks) {
