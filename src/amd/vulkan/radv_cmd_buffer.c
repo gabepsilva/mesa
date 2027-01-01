@@ -7326,6 +7326,13 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2 
 
    bool has_CB_meta = true, has_DB_meta = true;
    bool image_is_coherent = image ? radv_image_is_l2_coherent(device, image, range) : false;
+   static int opt_no_compute_l2_inv = -1;
+   if (opt_no_compute_l2_inv < 0)
+      opt_no_compute_l2_inv = getenv("RADV_OPT_NO_COMPUTE_L2_INV") != NULL;
+   if (opt_no_compute_l2_inv && !image && cmd_buffer->qf == RADV_QUEUE_COMPUTE &&
+       !(src_flags & VK_ACCESS_2_HOST_WRITE_BIT) &&
+       can_skip_buffer_l2_flushes((struct radv_device *)device))
+      image_is_coherent = true;
    enum radv_cmd_flush_bits flush_bits = 0;
 
    if (image) {
