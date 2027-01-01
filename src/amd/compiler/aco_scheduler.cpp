@@ -1328,7 +1328,13 @@ schedule_program(Program* program)
    /* If we already have less waves than the minimum, don't reduce them further.
     * Otherwise, sacrifice some waves and use more VGPRs, in order to improve scheduling.
     */
-   int vgpr_demand = std::max<int>(24, usage.vgpr) + 12 * reg_file_multiple;
+   static int opt_vgpr_slack = -2;
+   if (opt_vgpr_slack == -2) {
+      const char* e = getenv("ACO_OPT_VGPR_SLACK");
+      opt_vgpr_slack = e ? atoi(e) : -1;
+   }
+   int slack = opt_vgpr_slack >= 0 ? opt_vgpr_slack : (int)(12 * reg_file_multiple);
+   int vgpr_demand = std::max<int>(24, usage.vgpr) + slack;
    int target_waves = std::max(wave_minimum, program->dev.physical_vgprs / vgpr_demand);
    target_waves = max_suitable_waves(program, std::min<int>(program->num_waves, target_waves));
    assert(target_waves >= program->min_waves);
